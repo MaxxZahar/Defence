@@ -971,7 +971,7 @@ if "sim_results" in st.session_state:
                     "⬅️ Предыдущая",
                     on_click=go_prev_board,
                     disabled=(cur_pos == 0),
-                    use_container_width=True,
+                    width="stretch",
                 )
             with nav_sel:
                 selected_board_num = st.selectbox(
@@ -990,7 +990,7 @@ if "sim_results" in st.session_state:
                     "Следующая ➡️",
                     on_click=go_next_board,
                     disabled=(cur_pos >= len(matching_indices) - 1),
-                    use_container_width=True,
+                    width="stretch",
                 )
 
             target_deal = deals[selected_board_num]
@@ -1069,7 +1069,7 @@ if "sim_results" in st.session_state:
                 }
                 for c, t in sorted(target_dds.items(), key=lambda x: x[1], reverse=True)
             ]
-            st.dataframe(pd.DataFrame(single_deal_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(single_deal_rows), width="stretch", hide_index=True)
 
             def build_bbo_handviewer_url(deal_obj: Deal, contr: Contract) -> str:
                 def fmt_lin_hand(h):
@@ -1101,14 +1101,14 @@ if "sim_results" in st.session_state:
                     data=single_pbn,
                     file_name=f"board_{selected_board_num + 1}_{c_name}.pbn",
                     mime="text/plain",
-                    use_container_width=True,
+                    width="stretch",
                 )
             with btn_c2:
                 bbo_url = build_bbo_handviewer_url(target_deal, contract)
                 st.link_button(
                     label="🃏 Открыть в BBO Handviewer",
                     url=bbo_url,
-                    use_container_width=True,
+                    width="stretch",
                 )
 
 
