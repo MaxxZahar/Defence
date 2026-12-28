@@ -1,0 +1,14 @@
+venv/
+.venv/
+__pycache__/
+.vscode/
+*~
+.directory
+archive
+deals
+arch.md
+data.pbn
+hybrid.py
+main.py
+simulated_deals.pbn
+old_readme.md
