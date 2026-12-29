@@ -629,18 +629,76 @@ for tab, seat in zip(tabs, seat_order):
 # =====================================================================
 # ИНТЕРФЕЙС: БЛОК 3. ДОПОЛНИТЕЛЬНОЕ УСЛОВИЕ НА DEALER SYNTAX
 # =====================================================================
-with st.expander("3. Дополнительное условие на языке Dealer (для сложных/межмастных правил)", expanded=False):
-    custom_expr = st.text_area(
-        "Доступны: north, south, east, west; масти: spades(), hearts(), diamonds(), clubs(); "
-        "функции: hcp(), shape(), controls(), losers(), hascard(); операторы: &&, ||, !",
-        value="",
-        placeholder="Например: (clubs(north) >= 5 || diamonds(north) >= 5) && spades(north) < 4 && hearts(north) < 4",
-        height=85,
-        key="custom_python_expr"
-    )
+if "show_dealer_help" not in st.session_state:
+    st.session_state["show_dealer_help"] = False
 
+def toggle_dealer_help():
+    st.session_state["show_dealer_help"] = not st.session_state["show_dealer_help"]
+
+with st.expander("3. Дополнительное условие на языке Dealer (для сложных/межмастных правил)", expanded=False):
+    # Когда шпаргалка открыта, расширяем правую колонку для удобного чтения
+    col_ratios = [2.2, 1.8] if st.session_state["show_dealer_help"] else [3.3, 1.2]
+    expr_col, help_col = st.columns(col_ratios)
+
+    with expr_col:
+        custom_expr = st.text_area(
+            "Доступны: north, south, east, west; масти: spades(), hearts(), diamonds(), clubs(); "
+            "функции: hcp(), shape(), controls(), losers(); операторы: &&, ||, !",
+            value="",
+            placeholder="Например: shape(south, any 4333 + any 4432 + any 5332 - 5xxx - x5xx)",
+            height=140 if st.session_state["show_dealer_help"] else 90,
+            key="custom_python_expr"
+        )
+
+    with help_col:
+        if not st.session_state["show_dealer_help"]:
+            st.write("")
+            st.write("")
+            st.button(
+                "📖 Шпаргалка по shape() и Dealer",
+                on_click=toggle_dealer_help,
+                width="stretch",
+            )
+        else:
+            with st.container(border=True):
+                h_title, h_close = st.columns([4, 1])
+                with h_title:
+                    st.markdown("**📖 Шпаргалка по `shape()` и Dealer**")
+                with h_close:
+                    st.button(
+                        "✖️",
+                        help="Закрыть шпаргалку",
+                        on_click=toggle_dealer_help,
+                        width="stretch",
+                    )
+
+                st.markdown(
+                    """
+                    **Функция `shape(рука, шаблон)`** — порядок мастей всегда фиксированный: **♠ — ♥ — ♦ — ♣** (`north`, `south`, `east`, `west`).
+
+                    * **Точный расклад:** `shape(north, 5422)`
+                    * **Любой порядок (`any`):** `shape(south, any 4432)`
+                    * **Любая длина (`x`):** `shape(north, 5xxx)` (10–13 карт: `t`, `j`, `q`, `k`)
+                    * **Объединение (`+`) и исключение (`-`):**
+                      * `shape(south, any 4333 + any 4432 + any 5332)` — ровный
+                      * `shape(south, any 4333 + any 4432 + any 5332 - 5xxx - x5xx)` — ровный без 5-ки мажора
+                      * `shape(north, xx55 + xx6x + xxx6)` — 5-5 в минорах или 6+
+
+                    ---
+                    **Другие функции и операторы:**
+                    * **Длины:** `spades(north)`, `hearts(north)`, `diamonds(north)`, `clubs(north)`
+                    * **Сила:** `hcp(south)`, `hcp(south, spades)`, `controls(south)`, `losers(south)`
+                    * **Логика:** `&&` (И), `||` (ИЛИ), `!` (НЕ), скобки `( ... )`
+
+                    ```text
+                    shape(north, xx54 + xx45 + xx55) && hcp(north) >= 10
+                    ```
+                    """
+                )
 
 run_btn = st.button("🚀 Запустить генерацию и DDS-анализ", type="primary", width="stretch")
+
+
 
 
 # =====================================================================
@@ -704,17 +762,95 @@ def fast_numpy_generate_deals(
     suit_map = {"spades": 0, "hearts": 1, "diamonds": 2, "clubs": 3}
 
     # Если есть выражение Dealer из Блока 3, компилируем его через endplay
+    def check_dealer_shape(hand_obj, pattern_str: str) -> bool:
+        """Проверяет руку на соответствие паттерну Dealer shape (напр. 'any 4432 + 5xxx - 54xx')."""
+        actual = (
+            len(hand_obj.spades),
+            len(hand_obj.hearts),
+            len(hand_obj.diamonds),
+            len(hand_obj.clubs),
+        )
+        actual_sorted = tuple(sorted(actual))
+
+        def match_single_token(tok: str) -> bool:
+            tok = tok.strip().lower()
+            is_any = False
+            if tok.startswith("any "):
+                is_any = True
+                tok = tok[4:].strip()
+
+            if len(tok) != 4:
+                raise ValueError(f"Некорректный шаблон длины в shape(): '{tok}' (ожидается 4 символа, напр. 4432 или 5xxx)")
+
+            # Преобразуем символы '0'-'9', 't'(10), 'j'(11), 'q'(12), 'k'(13), 'x'(любое)
+            char_to_val = {
+                "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6,
+                "7": 7, "8": 8, "9": 9, "t": 10, "j": 11, "q": 12, "k": 13,
+            }
+
+            if not is_any:
+                for ch, suit_len in zip(tok, actual):
+                    if ch == "x":
+                        continue
+                    if ch not in char_to_val:
+                        raise ValueError(f"Неизвестный символ '{ch}' в shape()")
+                    if suit_len != char_to_val[ch]:
+                        return False
+                return True
+            else:
+                if "x" not in tok:
+                    target_sorted = tuple(sorted(char_to_val[ch] for ch in tok))
+                    return actual_sorted == target_sorted
+                else:
+                    from itertools import permutations
+                    for perm in set(permutations(actual)):
+                        ok = True
+                        for ch, suit_len in zip(tok, perm):
+                            if ch == "x":
+                                continue
+                            if suit_len != char_to_val[ch]:
+                                ok = False
+                                break
+                        if ok:
+                            return True
+                    return False
+
+        # Разбиваем выражение на части по '+' и '-'
+        tokens = re.split(r"([+-])", pattern_str)
+        matched = False
+        current_op = "+"
+        for part in tokens:
+            part = part.strip()
+            if not part:
+                continue
+            if part in ("+", "-"):
+                current_op = part
+                continue
+            if current_op == "+":
+                if match_single_token(part):
+                    matched = True
+            elif current_op == "-":
+                if match_single_token(part):
+                    matched = False
+        return matched
+
     def compile_dealer_expr(expr_str: str):
-        """Транслирует синтаксис Dealer (spades(north) == 4 || hcp(south) >= 15) в быструю Python-функцию."""
         s = expr_str.strip()
         if not s:
             return None
 
-        # Заменяем логические операторы Dealer на Python
+        # 1. Транслируем shape(north, any 4432 + 5332) -> check_dealer_shape(d.north, "any 4432 + 5332")
+        s = re.sub(
+            r"\bshape\s*\(\s*(north|south|east|west)\s*,\s*([^)]+)\)",
+            lambda m: f'check_dealer_shape(d.{m.group(1)}, "{m.group(2).strip()}")',
+            s,
+        )
+
+        # 2. Логические операторы Dealer -> Python
         s = s.replace("&&", " and ").replace("||", " or ")
         s = re.sub(r"!(?!=)", " not ", s)
 
-        # Функции мастей: spades(north) -> len(d.north.spades)
+        # 3. Функции мастей: spades(north) -> len(d.north.spades)
         for suit_name in ("spades", "hearts", "diamonds", "clubs"):
             s = re.sub(
                 rf"\b{suit_name}\s*\(\s*(north|south|east|west)\s*\)",
@@ -722,14 +858,14 @@ def fast_numpy_generate_deals(
                 s,
             )
 
-        # hcp(north, spades) -> hcp(d.north.spades)
+        # 4. hcp(north, spades) -> hcp(d.north.spades)
         s = re.sub(
             r"\bhcp\s*\(\s*(north|south|east|west)\s*,\s*(spades|hearts|diamonds|clubs)\s*\)",
             r"hcp(d.\1.\2)",
             s,
         )
 
-        # hcp(north), controls(north), losers(north) -> hcp(d.north)
+        # 5. hcp(north), controls(north), losers(north) -> hcp(d.north)
         for fn_name in ("hcp", "controls", "losers"):
             s = re.sub(
                 rf"\b{fn_name}\s*\(\s*(north|south|east|west)\s*\)",
@@ -744,6 +880,7 @@ def fast_numpy_generate_deals(
             "controls": controls,
             "losers": losers,
             "is_balanced": is_balanced,
+            "check_dealer_shape": check_dealer_shape,
             "len": len,
         }
         return lambda deal_obj: bool(eval(code, safe_globals, {"d": deal_obj}))
