@@ -322,12 +322,13 @@ def capture_current_as_preset(name: str, contract_str: str, fixed_seat: str | No
     templated_expr = raw_expr
     if raw_expr:
         for seat, role_key in r_map.items():
-            seat_attr = SEAT_ATTR[seat]
+            seat_attr = SEAT_ATTR[seat]  # north, south, east, west
             templated_expr = re.sub(
-                rf"\bd\.{seat_attr}\b",
-                f"d.{{{role_key}}}",
+                rf"\b{seat_attr}\b",
+                f"{{{role_key}}}",
                 templated_expr
             )
+
 
     return {
         "name": name,
@@ -625,101 +626,88 @@ for tab, seat in zip(tabs, seat_order):
         }
 
 # =====================================================================
-# ИНТЕРФЕЙС: БЛОК 3. УНИКАЛЬНЫЕ УСЛОВИЯ НА PYTHON И ЗАПУСК
+# ИНТЕРФЕЙС: БЛОК 3. ДОПОЛНИТЕЛЬНОЕ УСЛОВИЕ НА DEALER SYNTAX
 # =====================================================================
-with st.expander("3. Дополнительное условие на Python (для сложных/межмастных правил)", expanded=False):
+with st.expander("3. Дополнительное условие на языке Dealer (для сложных/межмастных правил)", expanded=False):
     custom_expr = st.text_area(
-        "Доступны: d.north, d.south, d.east, d.west, .spades, .hearts, .diamonds, .clubs, hcp(), is_balanced(), controls(), losers()",
+        "Доступны: north, south, east, west; масти: spades(), hearts(), diamonds(), clubs(); "
+        "функции: hcp(), shape(), controls(), losers(), hascard(); операторы: &&, ||, !",
         value="",
-        placeholder="Например: (len(d.north.clubs) >= 5 or len(d.north.diamonds) >= 5)",
+        placeholder="Например: (clubs(north) >= 5 || diamonds(north) >= 5) && spades(north) < 4 && hearts(north) < 4",
         height=85,
         key="custom_python_expr"
     )
+
 
 run_btn = st.button("🚀 Запустить генерацию и DDS-анализ", type="primary", width="stretch")
 
 
 # =====================================================================
-# КОМПИЛЯЦИЯ ЕДИНОЙ ФУНКЦИИ ПРОВЕРКИ СДАЧИ
+# КОМПИЛЯЦИЯ НАТИВНОГО C-ФИЛЬТРА (DEALER SYNTAX)
 # =====================================================================
-def create_condition_fn(filters: dict, expr: str):
-    parsed_filters = {}
+SUIT_LETTER = {
+    "spades": "S",
+    "hearts": "H",
+    "diamonds": "D",
+    "clubs": "C",
+}
+
+def build_native_dealer_expr(filters: dict) -> str:
+    """Переводит визуальные фильтры в нативное C-выражение для endplay.dealer."""
+    clauses = []
+
     for seat, flt in filters.items():
         if flt is None:
-            parsed_filters[seat] = None
             continue
-        parsed_suits = {}
+        p_name = SEAT_ATTR[seat]  # north, south, east, west
+
+        # 1. Общие HCP
+        lo, hi = flt["hcp"]
+        if lo > 0:
+            clauses.append(f"hcp({p_name}) >= {lo}")
+        if hi < 37:
+            clauses.append(f"hcp({p_name}) <= {hi}")
+
+        # 2. Контроли и LTC
+        c_lo, c_hi = flt["ctrl"]
+        if c_lo > 0:
+            clauses.append(f"controls({p_name}) >= {c_lo}")
+        if c_hi < 12:
+            clauses.append(f"controls({p_name}) <= {c_hi}")
+
+        l_lo, l_hi = flt["ltc"]
+        if l_lo > 0:
+            clauses.append(f"losers({p_name}) >= {l_lo}")
+        if l_hi < 12:
+            clauses.append(f"losers({p_name}) <= {l_hi}")
+
+        # 3. Равномерность расклада (нативный shape в C)
+        if flt["bal"] == "Только ровный":
+            clauses.append(f"shape({p_name}, any 4333 + any 4432 + any 5332)")
+        elif flt["bal"] == "Только неровный":
+            clauses.append(f"!shape({p_name}, any 4333 + any 4432 + any 5332)")
+
+        # 4. Параметры по мастям
         for s_attr, s_rule in flt["suits"].items():
+            s_let = SUIT_LETTER[s_attr]
+
+            s_lo, s_hi = s_rule["len"]
+            if s_lo > 0:
+                clauses.append(f"{s_attr}({p_name}) >= {s_lo}")
+            if s_hi < 13:
+                clauses.append(f"{s_attr}({p_name}) <= {s_hi}")
+
+            sh_lo, sh_hi = s_rule["hcp"]
+            if sh_lo > 0:
+                clauses.append(f"hcp({p_name}, {s_attr}) >= {sh_lo}")
+            if sh_hi < 10:
+                clauses.append(f"hcp({p_name}, {s_attr}) <= {sh_hi}")
+
             req_ranks = parse_required_ranks(s_rule["cards_raw"])
-            parsed_suits[s_attr] = {
-                "len": s_rule["len"],
-                "hcp": s_rule["hcp"],
-                "ranks": req_ranks,
-            }
-        parsed_filters[seat] = {
-            "hcp": flt["hcp"],
-            "ctrl": flt["ctrl"],
-            "ltc": flt["ltc"],
-            "bal": flt["bal"],
-            "suits": parsed_suits,
-        }
+            for r in req_ranks:
+                clauses.append(f"hascard({p_name}, {r.abbr}{s_let})")
 
-    compiled_code = compile(expr.strip(), "<custom_filter>", "eval") if expr.strip() else None
-    eval_globals = {
-        "__builtins__": {},
-        "hcp": hcp,
-        "is_balanced": is_balanced,
-        "controls": controls,
-        "losers": losers,
-        "len": len,
-        "min": min,
-        "max": max,
-        "sum": sum,
-    }
-
-    def condition(d: Deal) -> bool:
-        for seat, flt in parsed_filters.items():
-            if flt is None:
-                continue
-
-            hand = getattr(d, SEAT_ATTR[seat])
-
-            if not (flt["hcp"][0] <= hcp(hand) <= flt["hcp"][1]):
-                return False
-
-            if flt["bal"] == "Только ровный" and not is_balanced(hand):
-                return False
-            if flt["bal"] == "Только неровный" and is_balanced(hand):
-                return False
-
-            if flt["ctrl"] != (0, 12):
-                if not (flt["ctrl"][0] <= controls(hand) <= flt["ctrl"][1]):
-                    return False
-            if flt["ltc"] != (0, 12):
-                if not (flt["ltc"][0] <= losers(hand) <= flt["ltc"][1]):
-                    return False
-
-            for s_attr, s_rule in flt["suits"].items():
-                suit_cards = getattr(hand, s_attr)
-
-                if not (s_rule["len"][0] <= len(suit_cards) <= s_rule["len"][1]):
-                    return False
-
-                if s_rule["hcp"] != (0, 10):
-                    if not (s_rule["hcp"][0] <= hcp(suit_cards) <= s_rule["hcp"][1]):
-                        return False
-
-                if s_rule["ranks"]:
-                    for req_rank in s_rule["ranks"]:
-                        if req_rank not in suit_cards:
-                            return False
-
-        if compiled_code is not None:
-            return bool(eval(compiled_code, eval_globals, {"d": d}))
-
-        return True
-
-    return condition
+    return " && ".join(clauses)
 
 # =====================================================================
 # ВЫПОЛНЕНИЕ СИМУЛЯЦИИ
@@ -728,9 +716,17 @@ if run_btn:
     try:
         contract = parse_contract(contract_str)
         predeal = make_predeal(my_seat, my_hand)
-        condition_fn = create_condition_fn(seat_filters, custom_expr)
+        slider_expr = build_native_dealer_expr(seat_filters)
+
+        parts = []
+        if slider_expr:
+            parts.append(slider_expr)
+        if custom_expr.strip():
+            parts.append(f"({custom_expr.strip()})")
+
+        dealer_constraint = " && ".join(parts) if parts else "1 == 1"
     except Exception as e:
-        st.error(f"Ошибка в настройках, картах или синтаксисе условия: {e}")
+        st.error(f"Ошибка в настройках или картах: {e}")
         st.stop()
 
     lead_player = contract.declarer.lho
@@ -748,26 +744,28 @@ if run_btn:
         f"**Разыгрывающий (👑):** {contract.declarer.name.upper()} | **Цель защиты:** {tricks_to_defeat}+ вз."
     )
 
-    progress_bar = st.progress(0.0, text="Генерация сдач...")
+    progress_bar = st.progress(0.0, text="Быстрая C-генерация сдач...")
     deals = []
-    batch_size = max(1, min(200, target_deals // 10 or 1))
+    gen_step = max(1, min(250, target_deals // 5 or 1))
 
     try:
-        for deal in generate_deals(condition_fn, predeal=predeal, produce=target_deals, max_attempts=10_000_000):
+        for deal in generate_deals(dealer_constraint, predeal=predeal, produce=target_deals, max_attempts=10_000_000):
             deal.trump = contract.denom
             deal.first = lead_player
             deals.append(deal)
 
-            if len(deals) % batch_size == 0 or len(deals) == target_deals:
+            if len(deals) % gen_step == 0 or len(deals) == target_deals:
                 pct = (len(deals) / target_deals) * 0.5
                 progress_bar.progress(pct, text=f"Сгенерировано {len(deals)} / {target_deals} сдач...")
     except Exception as e:
-        st.error(f"Ошибка при генерации сдач (возможно, фильтры противоречат друг другу): {e}")
+        st.error(f"Ошибка синтаксиса Dealer или несовместимые фильтры: {e}")
         st.stop()
 
     if not deals:
         st.error("Не удалось сгенерировать ни одной сдачи по заданным условиям.")
         st.stop()
+
+    batch_size = max(1, min(200, target_deals // 4 or 1))
 
     lead_stats = defaultdict(make_trick_tracker)
     dds_per_deal = []
