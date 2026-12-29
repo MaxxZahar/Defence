@@ -377,7 +377,7 @@
         }
       }
     },
-    "expr": "len(d.{dummy}.spades) == 4 or len(d.{dummy}.hearts) == 4"
+    "expr": "spades({dummy}) == 4 || hearts({dummy}) == 4"
   },
   "2БК": {
     "name": "2БК",

@@ -5,6 +5,7 @@ from collections import defaultdict, Counter
 from pathlib import Path
 
 import pandas as pd
+import numpy as np
 import streamlit as st
 
 from endplay.types import Deal, Contract, Player, Rank
@@ -643,71 +644,243 @@ run_btn = st.button("🚀 Запустить генерацию и DDS-анал�
 
 
 # =====================================================================
-# КОМПИЛЯЦИЯ НАТИВНОГО C-ФИЛЬТРА (DEALER SYNTAX)
+# ВЕКТОРИЗОВАННЫЙ NUMPY-ГЕНЕРАТОР СДАЧ
 # =====================================================================
-SUIT_LETTER = {
-    "spades": "S",
-    "hearts": "H",
-    "diamonds": "D",
-    "clubs": "C",
-}
+CARD_HCP = np.tile([0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4], 4).astype(np.int8)
+CARD_CTRL = np.tile([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2], 4).astype(np.int8)
+CARD_SUIT = np.repeat([0, 1, 2, 3], 13).astype(np.int8)  # 0=S, 1=H, 2=D, 3=C
+CARD_RANK = np.tile(np.arange(13, dtype=np.int8), 4)
+RANK_STRS = ["2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K", "A"]
+RANK_TO_IDX = {r: i for i, r in enumerate(RANK_STRS)}
 
-def build_native_dealer_expr(filters: dict) -> str:
-    """Переводит визуальные фильтры в нативное C-выражение для endplay.dealer."""
-    clauses = []
+def parse_hand_to_card_ids(hand_str: str) -> list[int]:
+    """Переводит строку руки '95.T984.7542.AQ3' в список ID карт 0..51."""
+    cleaned = hand_str.strip().upper().replace("10", "T")
+    if not cleaned:
+        return []
+    parts = cleaned.split(".")
+    if len(parts) != 4:
+        raise ValueError("Рука должна состоять из 4 мастей через точку (П.Ч.Б.Т).")
+    ids = []
+    for s_idx, suit_chars in enumerate(parts):
+        for ch in suit_chars:
+            if ch not in RANK_TO_IDX:
+                raise ValueError(f"Неизвестный номинал '{ch}' в руке.")
+            cid = s_idx * 13 + RANK_TO_IDX[ch]
+            if cid in ids:
+                raise ValueError(f"Дубликат карты '{ch}' в руке.")
+            ids.append(cid)
+    if len(ids) != 13:
+        raise ValueError(f"В зафиксированной руке должно быть 13 карт (сейчас {len(ids)}).")
+    return ids
 
-    for seat, flt in filters.items():
-        if flt is None:
-            continue
-        p_name = SEAT_ATTR[seat]  # north, south, east, west
+def card_ids_to_pbn_hand(cids: np.ndarray) -> str:
+    """Конвертирует массив из 13 ID карт в строку PBN вида 'AK32.Q98.T4.J954'."""
+    suits = [[], [], [], []]
+    for cid in np.sort(cids)[::-1]:
+        suits[cid // 13].append(RANK_STRS[cid % 13])
+    return ".".join("".join(s) for s in suits)
 
-        # 1. Общие HCP
-        lo, hi = flt["hcp"]
-        if lo > 0:
-            clauses.append(f"hcp({p_name}) >= {lo}")
-        if hi < 37:
-            clauses.append(f"hcp({p_name}) <= {hi}")
+def fast_numpy_generate_deals(
+    fixed_seat: str | None,
+    fixed_hand_str: str,
+    filters: dict,
+    target_count: int,
+    extra_dealer_expr: str = "",
+    progress_bar=None,
+    max_attempts: int = 10_000_000,
+    np_batch_size: int = 25000,
+) -> list[Deal]:
+    """Сверхбыстрая генерация сдач через векторизацию NumPy."""
+    fixed_ids = parse_hand_to_card_ids(fixed_hand_str) if fixed_seat else []
+    fixed_set = set(fixed_ids)
+    rem_deck = np.array([c for c in range(52) if c not in fixed_set], dtype=np.int8)
+    n_rem = len(rem_deck)
 
-        # 2. Контроли и LTC
-        c_lo, c_hi = flt["ctrl"]
-        if c_lo > 0:
-            clauses.append(f"controls({p_name}) >= {c_lo}")
-        if c_hi < 12:
-            clauses.append(f"controls({p_name}) <= {c_hi}")
+    open_seats = [s for s in ("N", "E", "S", "W") if s != fixed_seat]
+    rng = np.random.default_rng()
+    collected_deals: list[Deal] = []
 
-        l_lo, l_hi = flt["ltc"]
-        if l_lo > 0:
-            clauses.append(f"losers({p_name}) >= {l_lo}")
-        if l_hi < 12:
-            clauses.append(f"losers({p_name}) <= {l_hi}")
+    suit_map = {"spades": 0, "hearts": 1, "diamonds": 2, "clubs": 3}
 
-        # 3. Равномерность расклада (нативный shape в C)
-        if flt["bal"] == "Только ровный":
-            clauses.append(f"shape({p_name}, any 4333 + any 4432 + any 5332)")
-        elif flt["bal"] == "Только неровный":
-            clauses.append(f"!shape({p_name}, any 4333 + any 4432 + any 5332)")
+    # Если есть выражение Dealer из Блока 3, компилируем его через endplay
+    def compile_dealer_expr(expr_str: str):
+        """Транслирует синтаксис Dealer (spades(north) == 4 || hcp(south) >= 15) в быструю Python-функцию."""
+        s = expr_str.strip()
+        if not s:
+            return None
 
-        # 4. Параметры по мастям
-        for s_attr, s_rule in flt["suits"].items():
-            s_let = SUIT_LETTER[s_attr]
+        # Заменяем логические операторы Dealer на Python
+        s = s.replace("&&", " and ").replace("||", " or ")
+        s = re.sub(r"!(?!=)", " not ", s)
 
-            s_lo, s_hi = s_rule["len"]
-            if s_lo > 0:
-                clauses.append(f"{s_attr}({p_name}) >= {s_lo}")
-            if s_hi < 13:
-                clauses.append(f"{s_attr}({p_name}) <= {s_hi}")
+        # Функции мастей: spades(north) -> len(d.north.spades)
+        for suit_name in ("spades", "hearts", "diamonds", "clubs"):
+            s = re.sub(
+                rf"\b{suit_name}\s*\(\s*(north|south|east|west)\s*\)",
+                rf"len(d.\1.{suit_name})",
+                s,
+            )
 
-            sh_lo, sh_hi = s_rule["hcp"]
-            if sh_lo > 0:
-                clauses.append(f"hcp({p_name}, {s_attr}) >= {sh_lo}")
-            if sh_hi < 10:
-                clauses.append(f"hcp({p_name}, {s_attr}) <= {sh_hi}")
+        # hcp(north, spades) -> hcp(d.north.spades)
+        s = re.sub(
+            r"\bhcp\s*\(\s*(north|south|east|west)\s*,\s*(spades|hearts|diamonds|clubs)\s*\)",
+            r"hcp(d.\1.\2)",
+            s,
+        )
 
-            req_ranks = parse_required_ranks(s_rule["cards_raw"])
-            for r in req_ranks:
-                clauses.append(f"hascard({p_name}, {r.abbr}{s_let})")
+        # hcp(north), controls(north), losers(north) -> hcp(d.north)
+        for fn_name in ("hcp", "controls", "losers"):
+            s = re.sub(
+                rf"\b{fn_name}\s*\(\s*(north|south|east|west)\s*\)",
+                rf"{fn_name}(d.\1)",
+                s,
+            )
 
-    return " && ".join(clauses)
+        code = compile(s, "<dealer_expr>", "eval")
+        safe_globals = {
+            "__builtins__": {},
+            "hcp": hcp,
+            "controls": controls,
+            "losers": losers,
+            "is_balanced": is_balanced,
+            "len": len,
+        }
+        return lambda deal_obj: bool(eval(code, safe_globals, {"d": deal_obj}))
+
+    dealer_checker = compile_dealer_expr(extra_dealer_expr)
+
+
+    # Предварительно парсим обязательные карты из фильтров
+    parsed_req_cards: dict[str, list[int]] = {s: [] for s in open_seats}
+    for seat in open_seats:
+        flt = filters.get(seat)
+        if flt:
+            for s_attr, s_idx in suit_map.items():
+                req_ranks = parse_required_ranks(flt["suits"][s_attr]["cards_raw"])
+                for r in req_ranks:
+                    cid = s_idx * 13 + RANK_TO_IDX[r.abbr]
+                    if cid in fixed_set:
+                        raise ValueError(f"Карта {r.abbr} в масти {s_attr} уже находится в вашей фиксированной руке!")
+                    parsed_req_cards[seat].append(cid)
+
+    clean_fixed_str = fixed_hand_str.strip().upper().replace("10", "T") if fixed_seat else ""
+    attempts = 0
+
+    while len(collected_deals) < target_count and attempts < max_attempts:
+        cur_batch = min(np_batch_size, max_attempts - attempts)
+        attempts += cur_batch
+
+        # Равномерная случайная перестановка оставшихся карт для cur_batch сдач
+        rand_keys = rng.random((cur_batch, n_rem))
+        perms = rem_deck[np.argsort(rand_keys, axis=1)]
+
+        valid_mask = np.ones(cur_batch, dtype=bool)
+        seat_hands = {}
+
+        for idx, seat in enumerate(open_seats):
+            h_cards = perms[:, idx * 13 : (idx + 1) * 13]
+            seat_hands[seat] = h_cards
+            flt = filters.get(seat)
+            if flt is None:
+                continue
+
+            # 1. Обязательные конкретные карты
+            for req_cid in parsed_req_cards[seat]:
+                valid_mask &= (h_cards == req_cid).any(axis=1)
+            if not valid_mask.any():
+                break
+
+            # 2. Общие HCP
+            lo, hi = flt["hcp"]
+            if lo > 0 or hi < 37:
+                h_hcp = CARD_HCP[h_cards].sum(axis=1)
+                valid_mask &= (h_hcp >= lo) & (h_hcp <= hi)
+                if not valid_mask.any():
+                    break
+
+            # 3. Контроли
+            c_lo, c_hi = flt["ctrl"]
+            if c_lo > 0 or c_hi < 12:
+                h_ctrl = CARD_CTRL[h_cards].sum(axis=1)
+                valid_mask &= (h_ctrl >= c_lo) & (h_ctrl <= c_hi)
+                if not valid_mask.any():
+                    break
+
+            # 4. Длины мастей и HCP в мастях
+            suits_arr = CARD_SUIT[h_cards]
+            suit_lens = []
+            for s_attr, s_idx in suit_map.items():
+                in_suit = (suits_arr == s_idx)
+                s_len = in_suit.sum(axis=1)
+                suit_lens.append(s_len)
+
+                s_rule = flt["suits"][s_attr]
+                slo, shi = s_rule["len"]
+                if slo > 0 or shi < 13:
+                    valid_mask &= (s_len >= slo) & (s_len <= shi)
+
+                sh_lo, sh_hi = s_rule["hcp"]
+                if sh_lo > 0 or sh_hi < 10:
+                    s_hcp = (CARD_HCP[h_cards] * in_suit).sum(axis=1)
+                    valid_mask &= (s_hcp >= sh_lo) & (s_hcp <= sh_hi)
+
+            if not valid_mask.any():
+                break
+
+            # 5. Равномерность расклада (4333, 4432, 5332)
+            if flt["bal"] != "Любой":
+                lens_mat = np.sort(np.stack(suit_lens, axis=1), axis=1)
+                is_bal = (
+                    ((lens_mat[:, 0] == 3) & (lens_mat[:, 1] == 3) & (lens_mat[:, 2] == 3) & (lens_mat[:, 3] == 4))
+                    | ((lens_mat[:, 0] == 2) & (lens_mat[:, 1] == 3) & (lens_mat[:, 2] == 4) & (lens_mat[:, 3] == 4))
+                    | ((lens_mat[:, 0] == 2) & (lens_mat[:, 1] == 3) & (lens_mat[:, 2] == 3) & (lens_mat[:, 3] == 5))
+                )
+                valid_mask &= is_bal if flt["bal"] == "Только ровный" else ~is_bal
+                if not valid_mask.any():
+                    break
+
+            # 6. Проигрывающие (LTC)
+            l_lo, l_hi = flt["ltc"]
+            if l_lo > 0 or l_hi < 12:
+                ltc_total = np.zeros(cur_batch, dtype=np.int8)
+                ranks_arr = CARD_RANK[h_cards]
+                for s_idx in range(4):
+                    in_s = (suits_arr == s_idx)
+                    s_len = in_s.sum(axis=1)
+                    max_losers = np.minimum(s_len, 3)
+                    has_a = (in_s & (ranks_arr == 12)).any(axis=1)
+                    has_k = (in_s & (ranks_arr == 11)).any(axis=1) & (s_len >= 2)
+                    has_q = (in_s & (ranks_arr == 10)).any(axis=1) & (s_len >= 3)
+                    winners = has_a.astype(np.int8) + has_k.astype(np.int8) + has_q.astype(np.int8)
+                    ltc_total += np.maximum(0, max_losers - winners)
+                valid_mask &= (ltc_total >= l_lo) & (ltc_total <= l_hi)
+
+        # Собираем только прошедшие фильтр сдачи в объекты endplay.types.Deal
+        valid_indices = np.where(valid_mask)[0]
+        for v_idx in valid_indices:
+            pbn_hands = {}
+            if fixed_seat:
+                pbn_hands[fixed_seat] = clean_fixed_str
+            for seat in open_seats:
+                pbn_hands[seat] = card_ids_to_pbn_hand(seat_hands[seat][v_idx])
+
+            d = Deal(f"N:{pbn_hands['N']} {pbn_hands['E']} {pbn_hands['S']} {pbn_hands['W']}")
+            if dealer_checker is not None and not dealer_checker(d):
+                continue
+
+            collected_deals.append(d)
+            if len(collected_deals) >= target_count:
+                break
+
+        if progress_bar is not None:
+            pct = min(0.5, (len(collected_deals) / target_count) * 0.5)
+            progress_bar.progress(
+                pct,
+                text=f"Сгенерировано {len(collected_deals)} / {target_count} сдач (проверено {attempts // 1000} тыс.)..."
+            )
+
+    return collected_deals
 
 # =====================================================================
 # ВЫПОЛНЕНИЕ СИМУЛЯЦИИ
@@ -715,22 +888,11 @@ def build_native_dealer_expr(filters: dict) -> str:
 if run_btn:
     try:
         contract = parse_contract(contract_str)
-        predeal = make_predeal(my_seat, my_hand)
-        slider_expr = build_native_dealer_expr(seat_filters)
-
-        parts = []
-        if slider_expr:
-            parts.append(slider_expr)
-        if custom_expr.strip():
-            parts.append(f"({custom_expr.strip()})")
-
-        dealer_constraint = " && ".join(parts) if parts else "1 == 1"
+        fixed_seat = my_seat if my_hand.strip() else None
+        lead_player = contract.declarer.lho
     except Exception as e:
-        st.error(f"Ошибка в настройках или картах: {e}")
+        st.error(f"Ошибка в настройках контракта или руки: {e}")
         st.stop()
-
-    lead_player = contract.declarer.lho
-    fixed_seat = my_seat if my_hand.strip() else None
 
     if fixed_seat and SEAT_TO_PLAYER[fixed_seat] != lead_player:
         st.warning(
@@ -744,27 +906,26 @@ if run_btn:
         f"**Разыгрывающий (👑):** {contract.declarer.name.upper()} | **Цель защиты:** {tricks_to_defeat}+ вз."
     )
 
-    progress_bar = st.progress(0.0, text="Быстрая C-генерация сдач...")
-    deals = []
-    gen_step = max(1, min(250, target_deals // 5 or 1))
+    progress_bar = st.progress(0.0, text="Векторизованная NumPy-генерация сдач...")
 
     try:
-        for deal in generate_deals(dealer_constraint, predeal=predeal, produce=target_deals, max_attempts=10_000_000):
+        deals = fast_numpy_generate_deals(
+            fixed_seat=fixed_seat,
+            fixed_hand_str=my_hand,
+            filters=seat_filters,
+            target_count=target_deals,
+            extra_dealer_expr=custom_expr,
+            progress_bar=progress_bar,
+        )
+        for deal in deals:
             deal.trump = contract.denom
             deal.first = lead_player
-            deals.append(deal)
-
-            if len(deals) % gen_step == 0 or len(deals) == target_deals:
-                pct = (len(deals) / target_deals) * 0.5
-                progress_bar.progress(pct, text=f"Сгенерировано {len(deals)} / {target_deals} сдач...")
     except Exception as e:
-        st.error(f"Ошибка синтаксиса Dealer или несовместимые фильтры: {e}")
+        st.error(f"Ошибка при генерации сдач (проверьте карты, фильтры или синтаксис Dealer): {e}")
         st.stop()
-
     if not deals:
-        st.error("Не удалось сгенерировать ни одной сдачи по заданным условиям.")
+        st.error("Не удалось сгенерировать ни одной сдачи по заданным условиям за 10 млн попыток.")
         st.stop()
-
     batch_size = max(1, min(200, target_deals // 4 or 1))
 
     lead_stats = defaultdict(make_trick_tracker)
